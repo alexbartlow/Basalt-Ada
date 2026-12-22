@@ -168,6 +168,10 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
     }
     HcLaunch L{};
     L.a = a;
+    // cn_rows selects the down weights by pointer. The HC8 kernel needs the
+    // block scales even when the pack also supplies dense_i8 row copies.
+    const bool use_i8 = BASALT_CUDA_CC >= 90 && d.major >= 9 && a.i8_down != nullptr;
+    if (!use_i8) L.a.i8_down = L.a.i8_up = nullptr;
     L.nb = d.sms;
     L.slot = g_slot;
     g_slot = (g_slot + 1) % NSLOT;
@@ -181,8 +185,7 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
         HcFusedArgs& h = L.a;
         bool q8 = false;
         if (h.q_down == nullptr) {
-            const bool i8 = d.major >= 9 && a.i8_down != nullptr && a.i8_up != nullptr;   // the int8-row form needs no 8-bit down and up
-            q8 = (hc8_lookup(a.w_down, &h.q_down, &h.s_down) || i8) && (hc8_lookup(a.w_up, &h.q_up, &h.s_up) || i8) &&
+            q8 = (hc8_lookup(a.w_down, &h.q_down, &h.s_down) || use_i8) && (hc8_lookup(a.w_up, &h.q_up, &h.s_up) || use_i8) &&
                  (a.w_inject == nullptr || hc8_lookup(a.w_inject, &h.q_inject, &h.s_inject));
             for (int r = 0; q8 && r < 4; ++r) {
                 const int8_t* q = nullptr;
@@ -191,7 +194,7 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
                 if (h.pf[r] != nullptr && hc8_lookup(h.pf[r], &q, &sc, &bytes)) { h.pf[r] = q; h.pf_bytes[r] = bytes; }
             }
         } else {
-            q8 = ((h.q_up != nullptr && h.s_down != nullptr && h.s_up != nullptr) || (d.major >= 9 && a.i8_down != nullptr && a.i8_up != nullptr)) &&
+            q8 = ((h.q_up != nullptr && h.s_down != nullptr && h.s_up != nullptr) || use_i8) &&
                  (a.w_inject == nullptr || (h.q_inject != nullptr && h.s_inject != nullptr));
         }
         if (!q8) {
@@ -213,7 +216,6 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
         std::memcpy(L.tm, maps, sizeof L.tm);
     }
 #endif
-    const bool use_i8 = d.major >= 9 && a.i8_down != nullptr;
     L.nu = a.xq != nullptr && a.w_router == nullptr ? CN_MIN_NU : 0;   // whole q8_1 blocks
     launch_pdl(kKernels[use_i8 ? 1 : 0][g_dbg != nullptr ? 1 : 0][a.T - 1], dim3((unsigned) L.nb), dim3(THREADS), (size_t) SMEM,
                (cudaStream_t) stream, L);

@@ -731,7 +731,17 @@ int main(int argc, char** argv) {
                     }
                     {
                         K::PdlScope ps(true);
-                        K::hc_fused_read(make_args(W, 0), s);
+                        auto args = make_args(W, 0);
+#if BASALT_CUDA_CC == 89
+                        // A pack can supply both HC8 and dense_i8. Use zero row copies in
+                        // the idle eviction buffer. Both Ada tiles (8 + 1) must still match HC8.
+                        if (W == 9 && !cfg.router) {
+                            const size_t bytes = (size_t) wD * wLR + (size_t) wD * sizeof(float);
+                            if (bytes > evict_bytes || cudaMemsetAsync(devict, 0, bytes, s) != cudaSuccess) return 1;
+                            args.i8_down = args.i8_up = static_cast<const int8_t*>(devict);
+                        }
+#endif
+                        K::hc_fused_read(args, s);
                     }
                     if (cudaStreamSynchronize(s) != cudaSuccess) {
                         std::printf("wide hc8 %s T=%d failed: %s\n", sh.tag, W, cudaGetErrorString(cudaGetLastError()));
