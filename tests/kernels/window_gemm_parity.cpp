@@ -671,7 +671,13 @@ uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
 }
 void hashes() {
     struct H { wg::Format fmt; int64_t rows, K; int n; wg::Epilogue epi; const char* name; };
-    const H hs[] = {{wg::Format::Nvfp4, 8704, 6656, 1, wg::Epilogue::Store, "fp4 qgkv"},
+    const H hs[] = {{wg::Format::Nvfp4, 6144, 2048, 1, wg::Epilogue::Store, "fp4 d2 gate"},
+                    {wg::Format::Nvfp4, 2048, 6144, 1, wg::Epilogue::Store, "fp4 d2 down"},
+                    {wg::Format::Nvfp4, 2048, 2048, 1, wg::Epilogue::Store, "fp4 d2 q"},
+                    {wg::Format::Nvfp4, 256, 2048, 1, wg::Epilogue::Store, "fp4 d2 kv"},
+                    {wg::Format::Nvfp4, 512, 2048, 1, wg::Epilogue::Store, "fp4 d2 conv"},
+                    {wg::Format::Nvfp4, 2048, 10240, 1, wg::Epilogue::Store, "fp4 d2 fc"},
+                    {wg::Format::Nvfp4, 8704, 6656, 1, wg::Epilogue::Store, "fp4 qgkv"},
                     {wg::Format::Nvfp4, 6656, 4096, 1, wg::Epilogue::Store, "fp4 o"},
                     {wg::Format::Nvfp4, 19968, 6656, 2, wg::Epilogue::SwiGLU, "fp4 gate+up"},
                     {wg::Format::Nvfp4, 6656, 19968, 1, wg::Epilogue::Store, "fp4 down"},
@@ -735,6 +741,7 @@ void hashes() {
             cudaMemset(d_h, 0, (size_t) R * h.rows * 2);
             if (h.fmt == wg::Format::F8 && T > 16) continue;
             wg::gemm(c, act, T, ws, nullptr);
+            if (cudaDeviceSynchronize() != cudaSuccess || cudaGetLastError() != cudaSuccess) std::abort();
             uint64_t hv = fnv(down(d_y, y0.size()).data(), y0.size() * 4);
             hv = fnv(down(d_y16, y16.size()).data(), y16.size() * 2, hv);
             hv = fnv(down(d_h, (size_t) R * h.rows).data(), (size_t) R * h.rows * 2, hv);

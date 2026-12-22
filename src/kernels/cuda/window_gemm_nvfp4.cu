@@ -25,9 +25,11 @@ const Kernel& nvfp4_swiglu() {
 constexpr int RS_W = 128, MW_W = 2, RS_WG = 64;
 // below sm_90 there are no tensor copies: the same blocks load weights with plain loads
 constexpr bool kTM = BASALT_CUDA_CC >= 90;
+// Keep the planning kernels unchanged so the slices and reduction order stay fixed.
+constexpr int kShortStages = BASALT_CUDA_CC == 89 ? 2 : ST;
 const Kernel& nvfp4_wide(int nt) {
-    static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, kTM>(),
-                        k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, kTM>(),
+    static const Kernel k1 = make_kernel<F, RS_W, 1, CH, kShortStages, 1, MW_W, 1, kTM>(),
+                        k2 = make_kernel<F, RS_W, 1, CH, kShortStages, 2, MW_W, 1, kTM>(),
                         k4 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 2, kTM>(),
                         k8 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 2, kTM>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
@@ -35,8 +37,8 @@ const Kernel& nvfp4_wide(int nt) {
 
 // a SwiGLU pair: 64-row blocks of both matrices, each 128-row scale line read by two blocks
 const Kernel& nvfp4_swiglu_wide(int nt) {
-    static const Kernel k1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W, 1, kTM>(),
-                        k2 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 1, kTM>(),
+    static const Kernel k1 = make_kernel<F, RS_WG, 2, CH, kShortStages, 1, MW_W, 1, kTM>(),
+                        k2 = make_kernel<F, RS_WG, 2, CH, kShortStages, 2, MW_W, 1, kTM>(),
                         k4 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 2, kTM>(),
                         k8 = make_kernel<F, RS_WG, 2, CH, ST, 4, MW_W, 2, kTM>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;

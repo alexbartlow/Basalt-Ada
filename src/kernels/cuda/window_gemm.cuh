@@ -133,6 +133,55 @@ __device__ __forceinline__ uint4 ld_nc16(const void* p) {
     return v;
 }
 
+// Each E4M3 scale times each positive E2M1 magnitude fits BF16 exactly. Store the
+// eight low bytes and eight high bytes separately so PRMT can select four products
+// from the packed codes. The sign bit of each code selects a flipped high byte.
+struct Nvfp4Products {
+    uint4 row[256]{};
+
+    static __host__ __device__ constexpr unsigned product(unsigned scale, unsigned twice) {
+        if ((scale & 127) == 127) return 0x7fc0;
+        const unsigned sign = (scale & 128) << 8;
+        const unsigned e = (scale >> 3) & 15;
+        unsigned m = ((scale & 7) + (e ? 8 : 0)) * twice;
+        if (!m) return sign;
+        // Value = m * 2^(max(e, 1) - 11). Normalize m to [128, 256).
+        unsigned exponent = 127 + (e ? e : 1) - 11 + 7;
+        while (m < 128) {
+            m <<= 1;
+            --exponent;
+        }
+        return sign | (exponent << 7) | (m & 127);
+    }
+
+    __host__ __device__ constexpr Nvfp4Products() {
+        constexpr unsigned twice[] = {0, 1, 2, 3, 4, 6, 8, 12};
+        for (int s = 0; s < 256; ++s) {
+            for (int i = 0; i < 4; ++i) {
+                const unsigned a = product(s, twice[i]), b = product(s, twice[i + 4]);
+                row[s].x |= (a & 255) << (8 * i);
+                row[s].y |= (b & 255) << (8 * i);
+                row[s].z |= (a >> 8) << (8 * i);
+                row[s].w |= (b >> 8) << (8 * i);
+            }
+        }
+    }
+};
+
+static __device__ const Nvfp4Products nvfp4_products{};
+
+__device__ __forceinline__ void unpack_nvfp4_products(uint2 w, uint4 lut, unsigned (&out)[8]) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned v = (j < 2 ? w.x : w.y) >> (16 * (j & 1));
+        const unsigned lo = __byte_perm(lut.x, lut.y, v);
+        const unsigned mag = __byte_perm(lut.z, lut.w, v);
+        const unsigned hi = __byte_perm(mag, mag ^ 0x80808080u, 0x3210u | ((v & 0x8888u) >> 1));
+        out[2 * j] = __byte_perm(lo, hi, 0x5140);
+        out[2 * j + 1] = __byte_perm(lo, hi, 0x7362);
+    }
+}
+
 // CS: warps a row tile's columns are split over (each warp NT tiles of the call's CS NT): more warps an item for wide
 // windows, every column's sums still made by one warp in the same order
 // TM (NVFP4): one thread stages a chunk's codes with one tensor copy (TmArgs::wmap, 128-byte swizzle) and its scale lines
@@ -157,7 +206,9 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     // TM: the tensor copies' 128-byte swizzle needs stages on 1024-byte boundaries (the allowance has room for the shift)
     uint8_t* const smem = TM ? (uint8_t*) (((uintptr_t) smem_raw + 1023) & ~(uintptr_t) 1023) : smem_raw;
     __shared__ int last;
-    __shared__ float xchg[NM == 2 ? RS * kRows : 1];   // SwiGLU: the up rows for the gate warps
+    constexpr bool kProducts = BASALT_CUDA_CC == 89 && F == (int) Format::Nvfp4 && MW == 2 && CS == 1 && NT <= 2;
+    constexpr int pitch = kProducts ? NT * 8 : kRows;
+    __shared__ float xchg[NM == 2 ? RS * pitch : 1];   // SwiGLU: the up rows for the gate warps
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
     // an item of the grid is (row tile, K slice, row group), the group fastest: the blocks that run together read the
     // same weights, so a call of several groups reads each weight tile once from memory
@@ -225,6 +276,11 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
             }
         }
     };
+    __shared__ uint4 products[kProducts ? 256 : 1];
+    if constexpr (kProducts) {
+        // The first stage barrier publishes this table once per persistent block.
+        for (int j = threadIdx.x; j < 256; j += kThreads) products[j] = nvfp4_products.row[j];
+    }
     int iss_item = blockIdx.x, iss_c = 0, iss_q = 0;
     int iss_n = iss_item < items ? chunks_of(iss_item) : 0;
     auto issue_next = [&]() {
@@ -370,12 +426,18 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             s0 = ss[(r0l & 31) * C::kScalePiece + (r0l >> 5) * 4 + c];
                             s1 = ss[(r1l & 31) * C::kScalePiece + (r1l >> 5) * 4 + c];
                         }
-                        const unsigned sc0 = e4m3x2_bf16x2(s0 | (s0 << 8)), sc1 = e4m3x2_bf16x2(s1 | (s1 << 8));
                         unsigned h0[8], h1[8];
-                        e2m1x8_bf16x2_scaled(w0.x, sc0, *reinterpret_cast<unsigned(*)[4]>(h0));
-                        e2m1x8_bf16x2_scaled(w0.y, sc0, *reinterpret_cast<unsigned(*)[4]>(h0 + 4));
-                        e2m1x8_bf16x2_scaled(w1.x, sc1, *reinterpret_cast<unsigned(*)[4]>(h1));
-                        e2m1x8_bf16x2_scaled(w1.y, sc1, *reinterpret_cast<unsigned(*)[4]>(h1 + 4));
+                        if constexpr (kProducts) {
+                            const uint4 l0 = products[s0], l1 = products[s1];
+                            unpack_nvfp4_products(w0, l0, h0);
+                            unpack_nvfp4_products(w1, l1, h1);
+                        } else {
+                            const unsigned sc0 = e4m3x2_bf16x2(s0 | (s0 << 8)), sc1 = e4m3x2_bf16x2(s1 | (s1 << 8));
+                            e2m1x8_bf16x2_scaled(w0.x, sc0, *reinterpret_cast<unsigned(*)[4]>(h0));
+                            e2m1x8_bf16x2_scaled(w0.y, sc0, *reinterpret_cast<unsigned(*)[4]>(h0 + 4));
+                            e2m1x8_bf16x2_scaled(w1.x, sc1, *reinterpret_cast<unsigned(*)[4]>(h1));
+                            e2m1x8_bf16x2_scaled(w1.y, sc1, *reinterpret_cast<unsigned(*)[4]>(h1 + 4));
+                        }
 #pragma unroll
                         for (int s = 0; s < 4; ++s) {
                             a0[s] = h0[2 * s];
@@ -469,7 +531,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                         for (int j = 0; j < 4; ++j) {
                             const int col = ct0 + t * 8 + 2 * c + (j & 1);
                             const int rl = (rw * MW + mt) * 16 + g + 8 * (j >> 1);
-                            if (col < T) xchg[rl * kRows + col] = acc[mt][t][j] * su;
+                            if (col < T) xchg[rl * pitch + col] = acc[mt][t][j] * su;
                         }
             __syncthreads();
             if (wm == 0)
@@ -482,7 +544,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             const int col = ct0 + t * 8 + 2 * c + (j & 1);
                             const int rl = (rw * MW + mt) * 16 + g + 8 * (j >> 1);
                             if (col >= T || row0 + rl >= rows) continue;
-                            const float gv = acc[mt][t][j] * sg, uv = xchg[rl * kRows + col];
+                            const float gv = acc[mt][t][j] * sg, uv = xchg[rl * pitch + col];
                             const float hv = gv / (1.0f + expf(-gv)) * uv;
                             const int64_t cg = c0 + col;
                             if (a.y[0]) a.y[0][cg * a.ld_y[0] + row0 + rl] = hv;
